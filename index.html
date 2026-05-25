@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>新莊外送系統 - 自動清理版</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <link rel="stylesheet" href="https://unpkg.com/leaflet-routing-machine@3.2.12/dist/leaflet-routing-machine.css" />
+    <style>
+        body { margin: 0; display: flex; font-family: "Microsoft JhengHei", sans-serif; background: #1a1a1a; overflow: hidden; }
+        #sidebar { width: 320px; height: 100vh; background: #2c3e50; color: white; padding: 20px; box-sizing: border-box; display: flex; flex-direction: column; }
+        #map { flex: 1; height: 100vh; }
+        .order-card { background: #34495e; padding: 15px; margin-bottom: 10px; border-radius: 8px; border-left: 5px solid #f1c40f; transition: 0.3s; }
+        .btn-group { display: flex; gap: 8px; margin-top: 10px; }
+        button { cursor: pointer; border: none; padding: 10px; border-radius: 4px; font-weight: bold; }
+        .accept-btn { background: #27ae60; color: white; flex: 1; }
+        .start-btn { background: #e67e22; color: white; margin-top: auto; padding: 15px; font-size: 1.1rem; box-shadow: 0 -5px 15px rgba(0,0,0,0.3); }
+        .start-btn:disabled { background: #7f8c8d; cursor: not-allowed; }
+        #order-list { flex-grow: 1; overflow-y: auto; margin-top: 10px; }
+        .status-tag { font-size: 0.8rem; color: #2ecc71; margin-bottom: 10px; }
+    </style>
+</head>
+<body>
+
+<div id="sidebar">
+    <h2>新莊配送後台</h2>
+    <div class="status-tag" id="sys-status">● 系統在線：等待接單</div>
+    <div id="order-list"></div>
+    <button id="go-button" class="start-btn" onclick="startDelivery()" disabled>開始配送 (待命)</button>
+</div>
+
+<div id="map"></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/leaflet-routing-machine@3.2.12/dist/leaflet-routing-machine.js"></script>
+
+<script>
+    const map = L.map('map').setView([25.0357, 121.4502], 14);
+    L.tileLayer('https://{s}.tile.osm.org/{z}/{x}/{y}.png').addTo(map);
+
+    let riderMarker = null;
+    let routingControl = null;
+    let pendingTasks = []; 
+    let currentPathLine = [];
+    let activeMarkers = []; // store map markers for later cleanup
+
+    const riderIcon = L.icon({
+        iconUrl: 'https://cdn-icons-png.flaticon.com/512/7140/7140224.png',
+        iconSize: [40, 40],
+        iconAnchor: [20, 40]
+    });
+    riderMarker = L.marker([25.0357, 121.4502], { icon: riderIcon }).addTo(map);
+
+    function generateOrder() {
+        const list = document.getElementById('order-list');
+        const id = Math.floor(Math.random() * 9000) + 1000;
+        const rest = [25.03 + Math.random()*0.02, 121.44 + Math.random()*0.02];
+        const cust = [25.03 + Math.random()*0.02, 121.44 + Math.random()*0.02];
+
+        const card = document.createElement('div');
+        card.className = 'order-card';
+        card.id = `order-${id}`;
+        card.innerHTML = `
+            <p><strong>📦 訂單 #${id}</strong></p>
+            <div class="btn-group">
+                <button class="accept-btn" onclick="acceptOrder(${id}, [${rest}], [${cust}])">接單</button>
+                <button style="background:#95a5a6;color:white" onclick="this.closest('.order-card').remove()">拒絕</button>
+            </div>
+        `;
+        list.prepend(card);
+    }
+
+    function acceptOrder(id, restPos, custPos) {
+        const el = document.getElementById(`order-${id}`);
+        if (el) el.remove();
+        document.getElementById('go-button').disabled = false;
+        document.getElementById('go-button').innerText = "開始配送 (已接單)";
+        
+        const restLL = L.latLng(restPos[0], restPos[1]);
+        const custLL = L.latLng(custPos[0], custPos[1]);
+
+        // create and store markers for later cleanup
+        const m1 = L.circleMarker(restLL, {color: '#e74c3c', radius: 6, fillOpacity: 0.8}).addTo(map).bindPopup(`單#${id} 商家`);
+        const m2 = L.circleMarker(custLL, {color: '#2ecc71', radius: 6, fillOpacity: 0.8}).addTo(map).bindPopup(`單#${id} 客戶`);
+        activeMarkers.push(m1, m2);
+
+        pendingTasks.push({ pairId: id, type: 'rest', latlng: restLL });
+        pendingTasks.push({ pairId: id, type: 'cust', latlng: custLL });
+
+        calculateOptimizedRoute();
+    }
+
+    function calculateOptimizedRoute() {
+        let currentLoc = riderMarker.getLatLng();
+        let waypoints = [currentLoc];
+        let unvisited = [...pendingTasks];
+        let visitedIds = new Set();
+
+        while (unvisited.length > 0) {
+            let closestIdx = -1;
+            let minDist = Infinity;
+            for (let i = 0; i < unvisited.length; i++) {
+                const t = unvisited[i];
+                // don't visit customer before its restaurant
+                if (t.type === 'cust' && !visitedIds.has(`rest-${t.pairId}`)) continue;
+                let d = currentLoc.distanceTo(t.latlng);
+                if (d < minDist) { minDist = d; closestIdx = i; }
+            }
+            if (closestIdx !== -1) {
+                const next = unvisited.splice(closestIdx, 1)[0];
+                waypoints.push(next.latlng);
+                visitedIds.add(`${next.type}-${next.pairId}`);
+                currentLoc = next.latlng;
+            } else break;
+        }
+
+        if (routingControl) map.removeControl(routingControl);
+        routingControl = L.Routing.control({
+            waypoints: waypoints,
+            createMarker: function() { return null; },
+            lineOptions: { styles: [{ color: '#f1c40f', weight: 6, opacity: 0.8 }] }
+        }).on('routesfound', function(e) {
+            // Normalize coordinates to L.LatLng objects
+            const coords = e.routes && e.routes[0] && e.routes[0].coordinates ? e.routes[0].coordinates : [];
+            currentPathLine = coords.map(c => {
+                if (c && typeof c.lat === 'number' && typeof c.lng === 'number') return L.latLng(c.lat, c.lng);
+                if (c && c.latLng) return L.latLng(c.latLng.lat, c.latLng.lng);
+                return null;
+            }).filter(Boolean);
+        }).addTo(map);
+    }
+
+    async function startDelivery() {
+        if (currentPathLine.length === 0) return;
+        
+        // 1. Pre-delivery cleanup: clear unaccepted orders
+        document.getElementById('order-list').innerHTML = '<p style="color:#bdc3c7;text-align:center;">配送中，暫不接新單...</p>';
+        document.getElementById('go-button').disabled = true;
+        document.getElementById('go-button').innerText = "配送中...";
+        document.getElementById('sys-status').innerText = "● 狀態：配送執行中";
+        document.getElementById('sys-status').style.color = "#e67e22";
+
+        // 2. Animate rider along the path
+        for (let i = 0; i < currentPathLine.length; i++) {
+            const point = currentPathLine[i];
+            riderMarker.setLatLng(point);
+            await new Promise(resolve => setTimeout(resolve, 25)); 
+        }
+
+        // 3. Post-delivery cleanup
+        activeMarkers.forEach(marker => map.removeLayer(marker));
+        activeMarkers = []; 
+
+        if (routingControl) {
+            map.removeControl(routingControl);
+            routingControl = null;
+        }
+
+        pendingTasks = [];
+        currentPathLine = [];
+        document.getElementById('order-list').innerHTML = '';
+        document.getElementById('go-button').innerText = "開始配送 (待命)";
+        document.getElementById('sys-status').innerText = "● 系統在線：等待接單";
+        document.getElementById('sys-status').style.color = "#2ecc71";
+        
+        alert("本趟配送已全部完成！點位已清除。");
+    }
+
+    setInterval(generateOrder, 15000);
+    generateOrder();
+</script>
+
+</body>
+</html>
